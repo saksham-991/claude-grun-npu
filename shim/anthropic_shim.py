@@ -42,6 +42,9 @@ Tools:
 Rules: one tool call per reply; valid JSON on one line; never ask questions;
 your first reply must be a tool call unless the task is already answered;
 after a tool result either call another tool or give the final answer.
+Example (write a file):
+<tool>Write</tool>
+<args>{"file_path": "/data/data/com.termux/files/home/x.py", "content": "print(1)"}</args>
 """
 
 
