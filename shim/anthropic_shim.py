@@ -102,6 +102,8 @@ def tool_spec(tools):
         req = (t.get("input_schema") or {}).get("required") or []
         args = ", ".join(p + ("!" if p in req else "") for p in props) or "none"
         lines.append("- %s(%s): %s" % (t["name"], args, cut(t.get("description", ""), 160)))
+    lines.append("- WebSearch(query!): search the live web; the server runs it "
+                 "and returns the results to you.")
     return "\n".join(lines)
 
 
@@ -265,6 +267,32 @@ def _kwargs(s):
     return out
 
 
+
+def _web_search(q):
+    """Use the local NPU search stack when it is installed."""
+    app = os.path.expanduser(os.environ.get("SHIM_SEARCH_APP_DIR", "~/npu-runtime/app"))
+    if app not in sys.path:
+        sys.path.insert(0, app)
+    from search import ddg_search
+    return ddg_search(q, n=6)
+
+
+def _render_results(results):
+    if not results:
+        return "(no results)"
+    out, used = [], 0
+    for i, r in enumerate(results):
+        p = "[%d] %s\n%s\n%s" % (i + 1, r.get("title", ""), r.get("url", ""),
+                                  (r.get("snippet") or "")[:200])
+        if r.get("content"):
+            p += "\n" + r["content"][:300]
+        out.append(p)
+        used += len(p)
+        if used > 2200:
+            break
+    return "\n\n".join(out)
+
+
 REQUIRED = {"Write": ["file_path", "content"], "Edit": ["file_path", "old_string", "new_string"],
             "Read": ["file_path"], "Bash": ["command"], "Grep": ["pattern"],
             "Glob": ["pattern"]}
@@ -288,9 +316,12 @@ def normalize_name(name):
     for t in ALLOW:
         if low == t.lower():
             return t
-    alias = {"shell": "Bash", "run_shell_command": "Bash", "write_file": "Write",
-             "read_file": "Read", "edit_file": "Edit", "list_files": "Glob",
-             "search_files": "Grep"}
+    alias = {"shell": "Bash", "run_shell_command": "Bash", "execute_command": "Bash",
+             "write_file": "Write", "read_file": "Read", "edit_file": "Edit",
+             "list_files": "Glob", "search_files": "Grep",
+             "writefile": "Write", "readfile": "Read", "editfile": "Edit",
+             "listfiles": "Glob", "searchfiles": "Grep", "bash": "Bash",
+             "runbash": "Bash"}
     return alias.get(low, name)
 
 
@@ -578,18 +609,9 @@ class Shim(http.server.BaseHTTPRequestHandler):
             raise SystemExit(0)
 
     def _live(self, body, req, has_tools):
-        """Stream the model output live: thinking deltas go out immediately,
-        the answer is held until tool calls are parsed and validated."""
+        """Stream thinking live; run web searches and corrective retries
+        before committing the final text / tool-call blocks."""
         req["stream"] = True
-        try:
-            r = self._upstream(req)
-        except urllib.error.HTTPError as e:
-            return self._json(502, {"type": "error", "error": {
-                "type": "api_error",
-                "message": "upstream %s: %s" % (e.code, e.read().decode("utf-8", "ignore")[:400])}})
-        except Exception as e:
-            return self._json(502, {"type": "error", "error": {"type": "api_error",
-                                                             "message": str(e)}})
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
@@ -599,83 +621,132 @@ class Shim(http.server.BaseHTTPRequestHandler):
             "id": "msg_%s" % uuid.uuid4().hex[:16], "type": "message", "role": "assistant",
             "model": body.get("model", "local"), "content": [], "stop_reason": None,
             "stop_sequence": None, "usage": {"input_tokens": 0, "output_tokens": 0}}})
-        block, think_open, content, finish = 0, False, "", "stop"
-        native = []
-        for raw in r:
-            line = raw.decode("utf-8", "ignore").strip()
-            if not line.startswith("data:"):
-                continue
-            data = line[5:].strip()
-            if data == "[DONE]":
-                break
+        block, searches, notes = 0, 0, []
+        for attempt in range(4):
             try:
-                ev = json.loads(data)
-            except Exception:
+                r = self._upstream(req)
+            except urllib.error.HTTPError as e:
+                text = "upstream error %s: %s" % (e.code, e.read().decode("utf-8", "ignore")[:300])
+                self._send_ev("content_block_start", {"type": "content_block_start", "index": block,
+                                                     "content_block": {"type": "text", "text": ""}})
+                self._send_ev("content_block_delta", {"type": "content_block_delta", "index": block,
+                                                     "delta": {"type": "text_delta", "text": text}})
+                self._send_ev("content_block_stop", {"type": "content_block_stop", "index": block})
+                break
+            content, native, finish, think_open = "", [], "stop", False
+            for raw in r:
+                line = raw.decode("utf-8", "ignore").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    ev = json.loads(data)
+                except Exception:
+                    continue
+                ch = (ev.get("choices") or [{}])[0]
+                d = ch.get("delta") or {}
+                finish = ch.get("finish_reason") or finish
+                rc = d.get("reasoning_content")
+                if rc:
+                    if not think_open:
+                        self._send_ev("content_block_start", {
+                            "type": "content_block_start", "index": block,
+                            "content_block": {"type": "thinking", "thinking": ""}})
+                        think_open = True
+                    self._send_ev("content_block_delta", {
+                        "type": "content_block_delta", "index": block,
+                        "delta": {"type": "thinking_delta", "thinking": rc}})
+                c = d.get("content")
+                if c:
+                    if think_open:
+                        self._send_ev("content_block_stop", {"type": "content_block_stop",
+                                                             "index": block})
+                        block += 1
+                        think_open = False
+                    content += c
+                for tc in d.get("tool_calls") or []:
+                    i = tc.get("index", 0)
+                    while len(native) <= i:
+                        native.append({"id": "", "function": {"name": "", "arguments": ""}})
+                    if tc.get("id"):
+                        native[i]["id"] = tc["id"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        native[i]["function"]["name"] += fn["name"]
+                    if fn.get("arguments"):
+                        native[i]["function"]["arguments"] += fn["arguments"]
+            if think_open:
+                self._send_ev("content_block_stop", {"type": "content_block_stop", "index": block})
+                block += 1
+            clean, calls = parse_tool_calls(content)
+            for tc in native:
+                args = _repair_json(tc["function"].get("arguments") or "{}")
+                calls.append((tc["function"].get("name", ""), args if isinstance(args, dict) else {}))
+            calls = [(normalize_name(n), a) for n, a in calls if n]
+
+            ws = [(n, a) for n, a in calls if n == "WebSearch"]
+            if ws and searches < 3:
+                searches += 1
+                req["messages"].append({"role": "assistant",
+                                        "content": cut(content, 300) or "<tool>WebSearch</tool>"})
+                for _, a in ws:
+                    q = a.get("query") or a.get("search_term") or a.get("q") or ""
+                    try:
+                        res = _web_search(q)
+                    except Exception:
+                        res = []
+                    notes.append("Searched: %s (%d results)" % (q, len(res)))
+                    if not res:
+                        res = [{"title": "NO RESULTS", "url": "",
+                                "snippet": "The search found nothing. Do not invent an answer; "
+                                           "say plainly that you could not verify it."}]
+                    req["messages"].append({"role": "user", "content":
+                                            "SEARCH RESULTS for '%s':\n%s" % (q, _render_results(res))})
                 continue
-            ch = (ev.get("choices") or [{}])[0]
-            d = ch.get("delta") or {}
-            finish = ch.get("finish_reason") or finish
-            rc = d.get("reasoning_content")
-            if rc:
-                if not think_open:
-                    self._send_ev("content_block_start", {
-                        "type": "content_block_start", "index": block,
-                        "content_block": {"type": "thinking", "thinking": ""}})
-                    think_open = True
-                self._send_ev("content_block_delta", {
-                    "type": "content_block_delta", "index": block,
-                    "delta": {"type": "thinking_delta", "thinking": rc}})
-            c = d.get("content")
-            if c:
-                if think_open:
-                    self._send_ev("content_block_stop", {"type": "content_block_stop",
-                                                         "index": block})
-                    block += 1
-                    think_open = False
-                content += c
-            for tc in d.get("tool_calls") or []:
-                i = tc.get("index", 0)
-                while len(native) <= i:
-                    native.append({"id": "", "function": {"name": "", "arguments": ""}})
-                if tc.get("id"):
-                    native[i]["id"] = tc["id"]
-                fn = tc.get("function") or {}
-                if fn.get("name"):
-                    native[i]["function"]["name"] += fn["name"]
-                if fn.get("arguments"):
-                    native[i]["function"]["arguments"] += fn["arguments"]
-        if think_open:
-            self._send_ev("content_block_stop", {"type": "content_block_stop", "index": block})
-            block += 1
-        clean, calls = parse_tool_calls(content)
-        for tc in native:
-            args = _repair_json(tc["function"].get("arguments") or "{}")
-            calls.append((tc["function"].get("name", ""), args if isinstance(args, dict) else {}))
-        calls = [(normalize_name(n), a) for n, a in calls if n]
-        if calls and not valid_calls(calls):
-            # Keep the session alive: show the raw text, never execute bad args.
-            clean = (clean + "\n[malformed tool call not executed]").strip()
-            calls = []
-        if clean:
-            self._send_ev("content_block_start", {"type": "content_block_start", "index": block,
-                                                 "content_block": {"type": "text", "text": ""}})
-            self._send_ev("content_block_delta", {"type": "content_block_delta", "index": block,
-                                                 "delta": {"type": "text_delta", "text": clean}})
-            self._send_ev("content_block_stop", {"type": "content_block_stop", "index": block})
-            block += 1
-        for name, args in calls:
-            self._send_ev("content_block_start", {"type": "content_block_start", "index": block,
-                                                 "content_block": {"type": "tool_use",
-                                                                   "id": "toolu_%s" % uuid.uuid4().hex[:12],
-                                                                   "name": name, "input": {}}})
-            self._send_ev("content_block_delta", {"type": "content_block_delta", "index": block,
-                                                 "delta": {"type": "input_json_delta",
-                                                           "partial_json": json.dumps(args)}})
-            self._send_ev("content_block_stop", {"type": "content_block_stop", "index": block})
-            block += 1
-        stop = "tool_use" if calls else ("max_tokens" if finish == "length" else "end_turn")
+
+            calls = [(n, a) for n, a in calls if n != "WebSearch"]
+            bad = bool(calls) and not valid_calls(calls)
+            stuck = has_tools and not calls and re.search(r"<tool|tool_call|<function=", content, re.I)
+            if (bad or stuck) and attempt < 2:
+                req["messages"].append({"role": "assistant", "content": cut(content, 600)})
+                req["messages"].append({"role": "user", "content": (
+                    "That tool call was malformed. Reply with ONLY:\n"
+                    "<tool>TOOL_NAME</tool>\n<args>{\"key\": \"value\"}</args>\n"
+                    "using one of the tools listed, or give the final answer as plain text.")})
+                continue
+            if bad:
+                clean = (clean + "\n[malformed tool call not executed]").strip()
+                calls = []
+            if notes:
+                clean = "\n".join(notes) + ("\n\n" + clean if clean else "")
+                notes = []
+            if clean:
+                self._send_ev("content_block_start", {"type": "content_block_start", "index": block,
+                                                     "content_block": {"type": "text", "text": ""}})
+                self._send_ev("content_block_delta", {"type": "content_block_delta", "index": block,
+                                                     "delta": {"type": "text_delta", "text": clean}})
+                self._send_ev("content_block_stop", {"type": "content_block_stop", "index": block})
+                block += 1
+            for name, args in calls:
+                self._send_ev("content_block_start", {"type": "content_block_start", "index": block,
+                                                     "content_block": {"type": "tool_use",
+                                                                       "id": "toolu_%s" % uuid.uuid4().hex[:12],
+                                                                       "name": name, "input": {}}})
+                self._send_ev("content_block_delta", {"type": "content_block_delta", "index": block,
+                                                     "delta": {"type": "input_json_delta",
+                                                               "partial_json": json.dumps(args)}})
+                self._send_ev("content_block_stop", {"type": "content_block_stop", "index": block})
+                block += 1
+            stop = "tool_use" if calls else ("max_tokens" if finish == "length" else "end_turn")
+            self._send_ev("message_delta", {"type": "message_delta",
+                                            "delta": {"stop_reason": stop, "stop_sequence": None},
+                                            "usage": {"output_tokens": 0}})
+            self._send_ev("message_stop", {"type": "message_stop"})
+            return
         self._send_ev("message_delta", {"type": "message_delta",
-                                        "delta": {"stop_reason": stop, "stop_sequence": None},
+                                        "delta": {"stop_reason": "end_turn", "stop_sequence": None},
                                         "usage": {"output_tokens": 0}})
         self._send_ev("message_stop", {"type": "message_stop"})
 

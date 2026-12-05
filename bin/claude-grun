@@ -37,7 +37,7 @@ fi
 
 # A small local model needs an explicit "act" instruction; only add it when the
 # caller did not provide a system prompt of their own.
-DEFAULT_SYS="You are an autonomous coding agent. Use the tools immediately, one at a time. Never ask questions; verify by running the code."
+DEFAULT_SYS="You are an autonomous coding agent. Use the tools immediately, one at a time. Never ask questions; verify by running the code. Use absolute paths inside the current working directory; /tmp is not writable on Android."
 case " $* " in
   *" --system-prompt "*|*" --append-system-prompt "*)
     exec grun "$D/native/claude" "$@" ;;
