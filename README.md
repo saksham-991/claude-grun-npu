@@ -109,7 +109,7 @@ Launcher variables (`bin/claude-grun`):
 | `ANTHROPIC_BASE_URL` | `http://127.0.0.1:$SHIM_PORT` | API endpoint used by Claude Code |
 | `ANTHROPIC_API_KEY` | `dummy` | no sign-in; any value |
 | `ANTHROPIC_MODEL` | `LFM3-1.7B-Frontier-tuned` | model ID sent to the gateway |
-| `CLAUDE_CODE_MAX_CONTEXT_TOKENS` | `16384` | declared window; stops the 200k assumption |
+| `CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT` | `1` | hide the unknown-model warning and disable Claude Code's own compaction; the shim compacts instead |
 | `CLAUDE_CODE_MAX_OUTPUT_TOKENS` | `2048` | output cap |
 | `SHIM_HANDOFF` | `$CLAUDE_GRUN_DIR/handoff/state-handoff.md` | single handoff file |
 
@@ -154,7 +154,7 @@ See [docs/HANDOFF.md](docs/HANDOFF.md) for details.
 | `claude-grun: Claude Code is not installed at ...` | run `bash scripts/install.sh` |
 | Connection refused on `:8095` | the launcher starts the shim; or run `python3 ~/claude-grun/shim/anthropic_shim.py` |
 | Connection refused on `:8090` | start the model server first |
-| Model "isn't recognized" warning | already handled by `CLAUDE_CODE_MAX_CONTEXT_TOKENS=16384`; update `claude-grun` if it reappears |
+| Model "isn't recognized" warning | already hidden by `CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1`; update `claude-grun` if it reappears |
 | First prompt sends only one word (`are`) | Claude Code's prompt suggestion is submitted by the Enter that confirms the trust dialog; the shim detects the truncated word and asks you to resend instead of acting |
 | Model answers with tool-call text instead of acting | the shim retries malformed calls twice; make the prompt explicit |
 | Reset resumed state | `rm ~/claude-grun/handoff/state-handoff.md` |

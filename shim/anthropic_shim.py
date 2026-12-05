@@ -527,7 +527,9 @@ class Shim(http.server.BaseHTTPRequestHandler):
             return self._json(404, {"type": "error", "error": {"type": "not_found_error",
                                                              "message": path}})
         req, has_tools = to_openai(body)
-        text, calls, finish = "", [], "stop"
+        if body.get("stream"):
+            return self._live(body, req, has_tools)
+        text, calls, finish, reasoning = "", [], "stop", ""
         for attempt in range(3):
             if os.environ.get("SHIM_DEBUG"):
                 with open(os.path.expanduser("~/agent-sandbox/wire.log"), "a") as f:
@@ -544,6 +546,7 @@ class Shim(http.server.BaseHTTPRequestHandler):
                                                                  "message": str(e)}})
             msg = ((ev.get("choices") or [{}])[0].get("message") or {})
             text = msg.get("content") or ""
+            reasoning = msg.get("reasoning_content") or ""
             finish = (ev.get("choices") or [{}])[0].get("finish_reason") or "stop"
             if os.environ.get("SHIM_DEBUG"):
                 with open(os.path.expanduser("~/agent-sandbox/wire.log"), "a") as f:
@@ -565,17 +568,126 @@ class Shim(http.server.BaseHTTPRequestHandler):
                 "That tool call was malformed. Reply with ONLY:\n"
                 "<tool>TOOL_NAME</tool>\n<args>{\"key\": \"value\"}</args>\n"
                 "using one of the tools listed, or give the final answer as plain text.")})
-        if body.get("stream"):
-            return self._stream(body, clean, calls, finish)
-        return self._full(body, clean, calls, finish)
+        return self._full(body, clean, calls, finish, reasoning)
+
+    def _send_ev(self, event, obj):
+        try:
+            self.wfile.write(("event: %s\ndata: %s\n\n" % (event, json.dumps(obj))).encode())
+            self.wfile.flush()
+        except OSError:
+            raise SystemExit(0)
+
+    def _live(self, body, req, has_tools):
+        """Stream the model output live: thinking deltas go out immediately,
+        the answer is held until tool calls are parsed and validated."""
+        req["stream"] = True
+        try:
+            r = self._upstream(req)
+        except urllib.error.HTTPError as e:
+            return self._json(502, {"type": "error", "error": {
+                "type": "api_error",
+                "message": "upstream %s: %s" % (e.code, e.read().decode("utf-8", "ignore")[:400])}})
+        except Exception as e:
+            return self._json(502, {"type": "error", "error": {"type": "api_error",
+                                                             "message": str(e)}})
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self._send_ev("message_start", {"type": "message_start", "message": {
+            "id": "msg_%s" % uuid.uuid4().hex[:16], "type": "message", "role": "assistant",
+            "model": body.get("model", "local"), "content": [], "stop_reason": None,
+            "stop_sequence": None, "usage": {"input_tokens": 0, "output_tokens": 0}}})
+        block, think_open, content, finish = 0, False, "", "stop"
+        native = []
+        for raw in r:
+            line = raw.decode("utf-8", "ignore").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                ev = json.loads(data)
+            except Exception:
+                continue
+            ch = (ev.get("choices") or [{}])[0]
+            d = ch.get("delta") or {}
+            finish = ch.get("finish_reason") or finish
+            rc = d.get("reasoning_content")
+            if rc:
+                if not think_open:
+                    self._send_ev("content_block_start", {
+                        "type": "content_block_start", "index": block,
+                        "content_block": {"type": "thinking", "thinking": ""}})
+                    think_open = True
+                self._send_ev("content_block_delta", {
+                    "type": "content_block_delta", "index": block,
+                    "delta": {"type": "thinking_delta", "thinking": rc}})
+            c = d.get("content")
+            if c:
+                if think_open:
+                    self._send_ev("content_block_stop", {"type": "content_block_stop",
+                                                         "index": block})
+                    block += 1
+                    think_open = False
+                content += c
+            for tc in d.get("tool_calls") or []:
+                i = tc.get("index", 0)
+                while len(native) <= i:
+                    native.append({"id": "", "function": {"name": "", "arguments": ""}})
+                if tc.get("id"):
+                    native[i]["id"] = tc["id"]
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    native[i]["function"]["name"] += fn["name"]
+                if fn.get("arguments"):
+                    native[i]["function"]["arguments"] += fn["arguments"]
+        if think_open:
+            self._send_ev("content_block_stop", {"type": "content_block_stop", "index": block})
+            block += 1
+        clean, calls = parse_tool_calls(content)
+        for tc in native:
+            args = _repair_json(tc["function"].get("arguments") or "{}")
+            calls.append((tc["function"].get("name", ""), args if isinstance(args, dict) else {}))
+        calls = [(normalize_name(n), a) for n, a in calls if n]
+        if calls and not valid_calls(calls):
+            # Keep the session alive: show the raw text, never execute bad args.
+            clean = (clean + "\n[malformed tool call not executed]").strip()
+            calls = []
+        if clean:
+            self._send_ev("content_block_start", {"type": "content_block_start", "index": block,
+                                                 "content_block": {"type": "text", "text": ""}})
+            self._send_ev("content_block_delta", {"type": "content_block_delta", "index": block,
+                                                 "delta": {"type": "text_delta", "text": clean}})
+            self._send_ev("content_block_stop", {"type": "content_block_stop", "index": block})
+            block += 1
+        for name, args in calls:
+            self._send_ev("content_block_start", {"type": "content_block_start", "index": block,
+                                                 "content_block": {"type": "tool_use",
+                                                                   "id": "toolu_%s" % uuid.uuid4().hex[:12],
+                                                                   "name": name, "input": {}}})
+            self._send_ev("content_block_delta", {"type": "content_block_delta", "index": block,
+                                                 "delta": {"type": "input_json_delta",
+                                                           "partial_json": json.dumps(args)}})
+            self._send_ev("content_block_stop", {"type": "content_block_stop", "index": block})
+            block += 1
+        stop = "tool_use" if calls else ("max_tokens" if finish == "length" else "end_turn")
+        self._send_ev("message_delta", {"type": "message_delta",
+                                        "delta": {"stop_reason": stop, "stop_sequence": None},
+                                        "usage": {"output_tokens": 0}})
+        self._send_ev("message_stop", {"type": "message_stop"})
 
     def _upstream(self, req):
         rq = urllib.request.Request(UP + "/v1/chat/completions", data=json.dumps(req).encode(),
                                     headers={"Content-Type": "application/json"}, method="POST")
         return urllib.request.urlopen(rq, timeout=900)
 
-    def _full(self, body, text, calls, finish):
+    def _full(self, body, text, calls, finish, reasoning=""):
         content = []
+        if reasoning:
+            content.append({"type": "thinking", "thinking": reasoning, "signature": ""})
         if text:
             content.append({"type": "text", "text": text})
         for name, args in calls:
@@ -588,7 +700,7 @@ class Shim(http.server.BaseHTTPRequestHandler):
                          "stop_reason": stop, "stop_sequence": None,
                          "usage": {"input_tokens": 0, "output_tokens": 0}})
 
-    def _stream(self, body, text, calls, finish):
+    def _stream(self, body, text, calls, finish, reasoning=""):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
@@ -607,6 +719,13 @@ class Shim(http.server.BaseHTTPRequestHandler):
             "model": body.get("model", "local"), "content": [], "stop_reason": None,
             "stop_sequence": None, "usage": {"input_tokens": 0, "output_tokens": 0}}})
         block = 0
+        if reasoning:
+            send("content_block_start", {"type": "content_block_start", "index": block,
+                                         "content_block": {"type": "thinking", "thinking": ""}})
+            send("content_block_delta", {"type": "content_block_delta", "index": block,
+                                         "delta": {"type": "thinking_delta", "thinking": reasoning}})
+            send("content_block_stop", {"type": "content_block_stop", "index": block})
+            block += 1
         if text:
             send("content_block_start", {"type": "content_block_start", "index": block,
                                          "content_block": {"type": "text", "text": ""}})
