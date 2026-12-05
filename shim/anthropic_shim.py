@@ -23,7 +23,7 @@ UP = os.environ.get("SHIM_UPSTREAM", "http://127.0.0.1:8090")
 PORT = int(os.environ.get("SHIM_PORT", "8095"))
 CTX_TOKENS = int(os.environ.get("SHIM_CTX", "16384"))
 PROMPT_BUDGET = int(os.environ.get("SHIM_PROMPT_BUDGET", "12000"))
-MAX_OUT = int(os.environ.get("SHIM_MAX_OUT", "1024"))
+MAX_OUT = int(os.environ.get("SHIM_MAX_OUT", "2048"))
 ALLOW = [t for t in (os.environ.get("SHIM_TOOLS") or
                     "Bash,Read,Write,Edit,Glob,Grep").split(",") if t]
 
@@ -229,6 +229,23 @@ def _kwargs(s):
             v = "/" + v
         out[m.group(1)] = v
     return out
+
+
+REQUIRED = {"Write": ["file_path", "content"], "Edit": ["file_path", "old_string", "new_string"],
+            "Read": ["file_path"], "Bash": ["command"], "Grep": ["pattern"],
+            "Glob": ["pattern"]}
+
+
+def valid_calls(calls):
+    """A small model sometimes emits truncated args; never execute those."""
+    for name, args in calls:
+        for k in REQUIRED.get(name, []):
+            v = args.get(k)
+            if not isinstance(v, str) or not v.strip():
+                return False
+            if v.count('"') % 2 or v.count("'") % 2 or v.rstrip().endswith("\\"):
+                return False
+    return True
 
 
 def normalize_name(name):
@@ -502,8 +519,9 @@ class Shim(http.server.BaseHTTPRequestHandler):
                     args = _repair_json(tc["function"].get("arguments") or "{}")
                     calls.append((tc["function"].get("name", ""),
                                   args if isinstance(args, dict) else {}))
-            malformed = (not calls and has_tools and
-                         re.search(r"<tool|tool_call|<function=", text, re.I))
+            malformed = has_tools and (
+                (not calls and re.search(r"<tool|tool_call|<function=", text, re.I))
+                or (calls and not valid_calls(calls)))
             if not malformed or attempt == 2:
                 break
             # Self-correct: a small model often botches the tool syntax once.
