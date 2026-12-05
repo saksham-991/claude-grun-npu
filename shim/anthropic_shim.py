@@ -52,6 +52,25 @@ def strip_reminders(text):
     return re.sub(r"<system-reminder>[\s\S]*?</system-reminder>", "", text or "").strip()
 
 
+_ctx_checked = [False]
+
+
+def effective_budget():
+    """Never outgrow the engine's real context: read n_ctx from /props once."""
+    global PROMPT_BUDGET, CTX_TOKENS
+    if not _ctx_checked[0]:
+        _ctx_checked[0] = True
+        try:
+            with urllib.request.urlopen(UP + "/props", timeout=3) as r:
+                n = int(json.loads(r.read()).get("n_ctx") or 0)
+            if n:
+                CTX_TOKENS = n
+                PROMPT_BUDGET = min(PROMPT_BUDGET, max(1500, n - 2500))
+        except Exception:
+            pass
+    return PROMPT_BUDGET
+
+
 def est_tokens(text):
     return max(1, len(text or "") // 3)
 
@@ -335,8 +354,11 @@ REQUIRED = {"Write": ["file_path", "content"], "Edit": ["file_path", "old_string
 
 
 def valid_calls(calls):
-    """A small model sometimes emits truncated args; never execute those."""
+    """A small model sometimes emits truncated args or placeholder names."""
+    known = set(ALLOW) | {"WebSearch"}
     for name, args in calls:
+        if name not in known:
+            return False
         for k in REQUIRED.get(name, []):
             v = args.get(k)
             if not isinstance(v, str) or not v.strip():
@@ -494,7 +516,7 @@ def shrink(req, workdir=""):
     def total():
         return sum(est_tokens(json.dumps(m)) for m in msgs)
 
-    if total() <= PROMPT_BUDGET:
+    if total() <= effective_budget():
         return req
     sys_msgs = [m for m in msgs[:1] if m.get("role") == "system"]
     rest = msgs[len(sys_msgs):]
@@ -524,7 +546,7 @@ def shrink(req, workdir=""):
     # Last resort: truncate the longest content, never drop a message silently.
     msgs = req["messages"]
     for _ in range(12):
-        if total() <= PROMPT_BUDGET:
+        if total() <= effective_budget():
             break
         i = max(range(len(msgs)), key=lambda k: len(msgs[k].get("content") or ""))
         c = msgs[i].get("content") or ""
@@ -556,8 +578,10 @@ class Shim(http.server.BaseHTTPRequestHandler):
                 with urllib.request.urlopen(UP + "/v1/models", timeout=3) as r:
                     d = json.loads(r.read())
                 items = d.get("data") or d.get("models") or []
-                out = [{"id": os.environ.get("SHIM_MODEL_NAME", "LFM3-1.7B-Frontier-tuned"),
-                        "object": "model", "created": int(time.time()), "owned_by": "local"}]
+                out = []
+                if os.environ.get("SHIM_MODEL_NAME"):
+                    out.append({"id": os.environ["SHIM_MODEL_NAME"], "object": "model",
+                                "created": int(time.time()), "owned_by": "local"})
                 for m in items:
                     mid = (m.get("id") or m.get("model") or m.get("name") or "local")
                     mid = os.path.basename(mid.split("\x00")[0]).replace(".gguf", "")
