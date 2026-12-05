@@ -105,6 +105,18 @@ def tool_spec(tools):
     return "\n".join(lines)
 
 
+ACK = re.compile(r"^\s*(ok(ay)?|k|thanks|thx|ty|cool|nice|got it|sure|yes|no|"
+                 r"lol|great|perfect|continue|go on)[\s.!?]*$", re.I)
+
+
+def last_user_text(body):
+    for m in reversed(body.get("messages") or []):
+        if m.get("role") == "user":
+            c = m.get("content")
+            return c if isinstance(c, str) else blocks_text(c)
+    return ""
+
+
 def to_openai(body):
     msgs = []
     # Claude Code ships a huge agent prompt with full tool docs; a 1.7B model
@@ -126,8 +138,13 @@ def to_openai(body):
         except Exception:
             pass
     tools = body.get("tools") or []
-    spec = tool_spec(tools)
-    if spec:
+    ack = bool(ACK.match(strip_reminders(last_user_text(body))))
+    # A bare "ok" is not a task: no tools at all, so the model cannot start
+    # exploring directories on its own.
+    spec = "" if ack else tool_spec(tools)
+    if ack:
+        sys_text += "\nThe user only acknowledged. Reply in one short sentence. Do not use tools."
+    elif spec:
         sys_text = (sys_text + "\n" + TOOL_PROTOCOL % spec).strip()
     if sys_text:
         msgs.append({"role": "system", "content": sys_text})
