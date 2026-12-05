@@ -293,6 +293,42 @@ def _render_results(results):
     return "\n\n".join(out)
 
 
+_BAD_PREFIX = ("/src", "/work", "/root", "/home/", "/opt", "/usr", "/etc",
+               "/var", "/tmp/", "/bin", "/sbin")
+
+
+def _cwd_of(body):
+    m = re.search(r"Primary working directory:\s*(\S+)", json.dumps(body))
+    return m.group(1) if m else os.path.expanduser("~")
+
+
+def fix_paths(calls, body):
+    """A small model invents Linux paths (/src, /work, /root). Redirect any
+    non-writable path to the file the user actually named, else the cwd."""
+    user = strip_reminders(last_user_text(body))
+    named = re.findall(r"(/[\w./-]+\.[A-Za-z0-9]{1,6})", user)
+    target = named[0] if named else _cwd_of(body)
+    out = []
+    for name, args in calls:
+        if not isinstance(args, dict):
+            out.append((name, args))
+            continue
+        for k, v in list(args.items()):
+            if not isinstance(v, str) or "path" not in k.lower():
+                continue
+            p = v.strip()
+            if p and not p.startswith("/"):
+                p = os.path.join(_cwd_of(body), p)
+            elif any(p == b or p.startswith(b) for b in _BAD_PREFIX):
+                if "/" in target:  # keep the user's filename when given
+                    p = target
+                else:
+                    p = os.path.join(target, os.path.basename(v) or "file.py")
+            args[k] = p
+        out.append((name, args))
+    return out
+
+
 REQUIRED = {"Write": ["file_path", "content"], "Edit": ["file_path", "old_string", "new_string"],
             "Read": ["file_path"], "Bash": ["command"], "Grep": ["pattern"],
             "Glob": ["pattern"]}
@@ -588,6 +624,7 @@ class Shim(http.server.BaseHTTPRequestHandler):
                     args = _repair_json(tc["function"].get("arguments") or "{}")
                     calls.append((tc["function"].get("name", ""),
                                   args if isinstance(args, dict) else {}))
+            calls = fix_paths(calls, body)
             malformed = has_tools and (
                 (not calls and re.search(r"<tool|tool_call|<function=", text, re.I))
                 or (calls and not valid_calls(calls)))
@@ -684,7 +721,7 @@ class Shim(http.server.BaseHTTPRequestHandler):
             for tc in native:
                 args = _repair_json(tc["function"].get("arguments") or "{}")
                 calls.append((tc["function"].get("name", ""), args if isinstance(args, dict) else {}))
-            calls = [(normalize_name(n), a) for n, a in calls if n]
+            calls = fix_paths([(normalize_name(n), a) for n, a in calls if n], body)
 
             ws = [(n, a) for n, a in calls if n == "WebSearch"]
             if ws and searches < 3:
