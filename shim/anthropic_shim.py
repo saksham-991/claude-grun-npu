@@ -432,6 +432,19 @@ class Shim(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.rstrip("/") in ("/v1/models", "/models"):
+            # Report the real model name from the upstream server, so the CLI
+            # shows "lfm3-1.7b-frontier-q8_0" instead of a generic "local".
+            try:
+                with urllib.request.urlopen(UP + "/v1/models", timeout=3) as r:
+                    d = json.loads(r.read())
+                for m in d.get("data", []):
+                    mid = (m.get("id") or "").split("\x00")[0]
+                    if "/" in mid or mid.endswith(".gguf"):
+                        m["id"] = os.path.basename(mid).replace(".gguf", "")
+                if d.get("data"):
+                    return self._json(200, d)
+            except Exception:
+                pass
             return self._json(200, {"object": "list", "data": [
                 {"id": "local", "object": "model", "created": int(time.time()),
                  "owned_by": "local"}]})
