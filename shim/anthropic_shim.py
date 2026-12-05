@@ -437,12 +437,19 @@ class Shim(http.server.BaseHTTPRequestHandler):
             try:
                 with urllib.request.urlopen(UP + "/v1/models", timeout=3) as r:
                     d = json.loads(r.read())
-                for m in d.get("data", []):
-                    mid = (m.get("id") or "").split("\x00")[0]
-                    if "/" in mid or mid.endswith(".gguf"):
-                        m["id"] = os.path.basename(mid).replace(".gguf", "")
-                if d.get("data"):
-                    return self._json(200, d)
+                items = d.get("data") or d.get("models") or []
+                out = []
+                for m in items:
+                    mid = (m.get("id") or m.get("model") or m.get("name") or "local")
+                    mid = os.path.basename(mid.split("\x00")[0]).replace(".gguf", "")
+                    out.append({"id": mid, "object": "model",
+                                "created": int(time.time()), "owned_by": "local"})
+                # Always offer "local" as an alias for scripts that hardcode it.
+                if not any(m["id"] == "local" for m in out):
+                    out.append({"id": "local", "object": "model",
+                                "created": int(time.time()), "owned_by": "local"})
+                if out:
+                    return self._json(200, {"object": "list", "data": out})
             except Exception:
                 pass
             return self._json(200, {"object": "list", "data": [
