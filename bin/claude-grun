@@ -13,6 +13,12 @@ export CLAUDE_CODE_DISABLE_1M_CONTEXT="${CLAUDE_CODE_DISABLE_1M_CONTEXT:-1}"
 export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY="${CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY:-1}"
 export SHIM_HANDOFF="${SHIM_HANDOFF:-$D/handoff/state-handoff.md}"
 
+if [ ! -x "$D/native/claude" ]; then
+  echo "claude-grun: Claude Code is not installed at $D/native/claude" >&2
+  echo "Run:  bash $D/../claude-grun-npu/scripts/install.sh   (or reinstall this repo)" >&2
+  exit 1
+fi
+
 # Start the shim on first use; it keeps the 16K prompt budget and the
 # lossless handoff file for this machine.
 if ! curl -fsS -m 1 "http://127.0.0.1:$SHIM_PORT/v1/models" >/dev/null 2>&1; then
