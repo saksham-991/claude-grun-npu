@@ -138,7 +138,21 @@ def to_openai(body):
         except Exception:
             pass
     tools = body.get("tools") or []
-    ack = bool(ACK.match(strip_reminders(last_user_text(body))))
+    last_clean = strip_reminders(last_user_text(body)).strip()
+    # Claude Code's prompt suggestion can be submitted as its first word only
+    # (e.g. "are") when Enter both confirms the trust dialog and the input box.
+    truncated = (last_clean.lower().strip("?.! ") in
+                 {"are", "is", "can", "could", "what", "why", "how", "do", "does",
+                  "did", "where", "when", "who", "will", "should", "would"}
+                 and len(last_clean.split()) == 1
+                 and not any(m.get("role") == "assistant" for m in body.get("messages") or []))
+    if truncated:
+        sys_text += ("\nThe user's message is only one word and was cut off. "
+                     "Ask them to resend the full request. Do not use tools.")
+        return shrink({"messages": [{"role": "system", "content": sys_text}] +
+                       [{"role": "user", "content": "Please resend your full request."}],
+                       "max_tokens": 64, "temperature": 0.2, "stream": False}, workdir_of(body)), False
+    ack = bool(ACK.match(last_clean))
     # A bare "ok" is not a task: no tools at all, so the model cannot start
     # exploring directories on its own.
     spec = "" if ack else tool_spec(tools)
