@@ -458,7 +458,8 @@ class Shim(http.server.BaseHTTPRequestHandler):
                 with urllib.request.urlopen(UP + "/v1/models", timeout=3) as r:
                     d = json.loads(r.read())
                 items = d.get("data") or d.get("models") or []
-                out = []
+                out = [{"id": os.environ.get("SHIM_MODEL_NAME", "LFM3-1.7B-Frontier-tuned"),
+                        "object": "model", "created": int(time.time()), "owned_by": "local"}]
                 for m in items:
                     mid = (m.get("id") or m.get("model") or m.get("name") or "local")
                     mid = os.path.basename(mid.split("\x00")[0]).replace(".gguf", "")
